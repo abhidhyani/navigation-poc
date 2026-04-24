@@ -86,4 +86,8 @@ dependencies {
   implementation(libs.maps.compose)
   implementation(libs.play.services.maps)
   implementation(libs.androidx.compose.material.icons.extended)
+
+  // Networking & Serialization
+  implementation(libs.okhttp)
+  implementation(libs.kotlinx.serialization.json)
 }

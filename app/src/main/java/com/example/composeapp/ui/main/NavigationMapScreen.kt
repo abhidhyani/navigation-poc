@@ -27,6 +27,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +60,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.delay
 import java.net.URLEncoder
+import com.example.composeapp.data.WeatherResponse
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 suspend fun fetchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
     if (query.length < 3) return@withContext emptyList()
@@ -110,8 +121,34 @@ fun distanceBetween(p1: LatLng, p2: LatLng): Float {
     return results[0]
 }
 
-fun calculateCheckpoints(route: List<LatLng>, numberOfMarkers: Int): List<WeatherCheckpoint> {
-    if (route.size < 2 || numberOfMarkers <= 0) return emptyList()
+suspend fun fetchFoxWeather(lat: Double, lon: Double): com.example.composeapp.data.WeatherData? = withContext(Dispatchers.IO) {
+    val client = OkHttpClient()
+    val json = Json { ignoreUnknownKeys = true }
+    val url = "https://api.foxweather.com/aggregate?units=imperial&latlong=${lat}%2C${lon}"
+    val request = Request.Builder()
+        .url(url)
+        .header("Host", "api.foxweather.com")
+        .header("platform", "android")
+        .header("version", "1.0.1")
+        .header("rain-token", "85801698-a900-11eb-bcbc-0242ac130002")
+        .header("user-agent", "okhttp/5.1.0")
+        .build()
+
+    try {
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@withContext null
+            val body = response.body?.string() ?: return@withContext null
+            val weatherResponse = json.decodeFromString<WeatherResponse>(body)
+            weatherResponse.data
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+        null
+    }
+}
+
+suspend fun calculateCheckpoints(route: List<LatLng>): List<WeatherCheckpoint> = withContext(Dispatchers.IO) {
+    if (route.size < 2) return@withContext emptyList()
 
     val distances = mutableListOf<Float>()
     var totalDistance = 0f
@@ -121,10 +158,17 @@ fun calculateCheckpoints(route: List<LatLng>, numberOfMarkers: Int): List<Weathe
         totalDistance += d
     }
 
+    // Calculate number of markers based on distance (e.g., 1 marker per 50,000 meters / 50 km)
+    // Ensure we have at least 1 marker if the route is long enough, but don't exceed a reasonable max (e.g., 10)
+    val distancePerMarker = 50000f // 50 km
+    val calculatedMarkers = (totalDistance / distancePerMarker).toInt()
+    val numberOfMarkers = calculatedMarkers.coerceIn(1, 10)
+
     val interval = totalDistance / (numberOfMarkers + 1)
     val checkpoints = mutableListOf<WeatherCheckpoint>()
     
-    val icons = listOf(Icons.Default.WbSunny, Icons.Default.Cloud, Icons.Default.WaterDrop)
+    val speedKmh = 40f
+    val speedMs = speedKmh * 1000f / 3600f // Convert km/h to m/s
     
     for (i in 1..numberOfMarkers) {
         val targetDistance = interval * i
@@ -140,19 +184,80 @@ fun calculateCheckpoints(route: List<LatLng>, numberOfMarkers: Int): List<Weathe
                 val lat = p1.latitude + (p2.latitude - p1.latitude) * fraction
                 val lng = p1.longitude + (p2.longitude - p1.longitude) * fraction
                 
-                val icon = icons[i % icons.size]
+                // Calculate time to reach this point
+                val timeToReachSeconds = targetDistance / speedMs
+                val timeToReachMillis = (timeToReachSeconds * 1000).toLong()
+                val targetTimeMillis = System.currentTimeMillis() + timeToReachMillis
+                
+                val weatherData = fetchFoxWeather(lat, lng)
+                
+                // Find the closest hourly forecast
+                var selectedTemp = 60 + (i * 2) % 15
+                var selectedPhrase = ""
+                var selectedDateStr: String? = null
+                
+                if (weatherData != null) {
+                    if (weatherData.hourly != null && weatherData.hourly.isNotEmpty()) {
+                        val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+                        var closestDiff = Long.MAX_VALUE
+                        var closestHourly = weatherData.hourly[0]
+                        
+                        for (hourly in weatherData.hourly) {
+                            try {
+                                val date = parser.parse(hourly.datetime)
+                                if (date != null) {
+                                    val diff = Math.abs(date.time - targetTimeMillis)
+                                    if (diff < closestDiff) {
+                                        closestDiff = diff
+                                        closestHourly = hourly
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                // Ignore parsing errors
+                            }
+                        }
+                        
+                        selectedTemp = closestHourly.temperature.value.toInt()
+                        selectedPhrase = closestHourly.phrase
+                        selectedDateStr = closestHourly.datetime
+                    } else {
+                        // Fallback to current weather if hourly is not available
+                        selectedTemp = weatherData.current.temperature.value.toInt()
+                        selectedPhrase = weatherData.current.phrase
+                        selectedDateStr = weatherData.current.datetime
+                    }
+                }
+                
+                val icon = when {
+                    selectedPhrase.contains("Rain", ignoreCase = true) || selectedPhrase.contains("Shower", ignoreCase = true) -> Icons.Default.WaterDrop
+                    selectedPhrase.contains("Cloud", ignoreCase = true) || selectedPhrase.contains("Overcast", ignoreCase = true) -> Icons.Default.Cloud
+                    else -> Icons.Default.WbSunny
+                }
                 val isSunny = icon == Icons.Default.WbSunny
-                val temp = 60 + (i * 2) % 15
-                val time = "${9 + i}:00 AM"
+                
+                val time = try {
+                    if (selectedDateStr != null) {
+                        val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+                        val formatter = SimpleDateFormat("h:mm a", Locale.US)
+                        val date = parser.parse(selectedDateStr)
+                        if (date != null) formatter.format(date) else "${9 + i}:00 AM"
+                    } else {
+                        // Fallback: format the calculated target time
+                        val formatter = SimpleDateFormat("h:mm a", Locale.US)
+                        formatter.format(java.util.Date(targetTimeMillis))
+                    }
+                } catch (e: Exception) {
+                    "${9 + i}:00 AM"
+                }
 
-                checkpoints.add(WeatherCheckpoint(LatLng(lat, lng), temp, time, icon, isSunny))
+                checkpoints.add(WeatherCheckpoint(LatLng(lat, lng), selectedTemp, time, icon, isSunny))
                 break
             }
             accumulated += d
         }
     }
     
-    return checkpoints
+    return@withContext checkpoints
 }
 
 suspend fun fetchRoute(start: LatLng, end: LatLng): List<LatLng>? = withContext(Dispatchers.IO) {
@@ -216,12 +321,15 @@ fun NavigationMapScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
 
     var locationA by remember { mutableStateOf("New York") }
     var locationB by remember { mutableStateOf("Philadelphia") }
 
     var suggestionsA by remember { mutableStateOf(emptyList<String>()) }
     var suggestionsB by remember { mutableStateOf(emptyList<String>()) }
+    
+    var isLoadingRoute by remember { mutableStateOf(false) }
 
     LaunchedEffect(locationA) {
         if (locationA.length >= 3) {
@@ -249,7 +357,11 @@ fun NavigationMapScreen(
         destination
     )) }
     
-    var checkpoints by remember { mutableStateOf(calculateCheckpoints(route, 3)) }
+    var checkpoints by remember { mutableStateOf(emptyList<WeatherCheckpoint>()) }
+
+    LaunchedEffect(route) {
+        checkpoints = calculateCheckpoints(route)
+    }
 
     val cameraPositionState = rememberCameraPositionState {
         position = CameraPosition.fromLatLngZoom(LatLng(40.3, -74.5), 8f)
@@ -364,13 +476,15 @@ fun NavigationMapScreen(
                             value = locationA, 
                             onValueChange = { locationA = it },
                             suggestions = suggestionsA,
-                            onSuggestionSelected = { locationA = it }
+                            onSuggestionSelected = { locationA = it },
+                            focusManager = focusManager
                         )
                         LocationTextField(
                             value = locationB, 
                             onValueChange = { locationB = it },
                             suggestions = suggestionsB,
-                            onSuggestionSelected = { locationB = it }
+                            onSuggestionSelected = { locationB = it },
+                            focusManager = focusManager
                         )
                     }
                 }
@@ -379,33 +493,40 @@ fun NavigationMapScreen(
                 
                 Button(
                     onClick = {
+                        if (isLoadingRoute) return@Button
+                        
+                        focusManager.clearFocus()
+                        isLoadingRoute = true
+                        
                         coroutineScope.launch {
-                            val startCoord = geocodeLocation(context, locationA)
-                            val endCoord = geocodeLocation(context, locationB)
-                            
-                            if (startCoord != null && endCoord != null) {
-                                origin = startCoord
-                                destination = endCoord
+                            try {
+                                val startCoord = geocodeLocation(context, locationA)
+                                val endCoord = geocodeLocation(context, locationB)
                                 
-                                val fetchedRoute = fetchRoute(startCoord, endCoord)
-                                if (fetchedRoute != null && fetchedRoute.isNotEmpty()) {
-                                    route = fetchedRoute
-                                    checkpoints = calculateCheckpoints(fetchedRoute, 4)
-                                } else {
-                                    // Fallback to straight line
-                                    route = listOf(startCoord, endCoord)
-                                    checkpoints = calculateCheckpoints(route, 4)
-                                }
-                                
-                                val bounds = LatLngBounds.Builder()
-                                    .include(startCoord)
-                                    .include(endCoord)
-                                    .build()
+                                if (startCoord != null && endCoord != null) {
+                                    origin = startCoord
+                                    destination = endCoord
                                     
-                                cameraPositionState.animate(
-                                    update = CameraUpdateFactory.newLatLngBounds(bounds, 150),
-                                    durationMs = 1000
-                                )
+                                    val fetchedRoute = fetchRoute(startCoord, endCoord)
+                                    if (fetchedRoute != null && fetchedRoute.isNotEmpty()) {
+                                        route = fetchedRoute
+                                    } else {
+                                        // Fallback to straight line
+                                        route = listOf(startCoord, endCoord)
+                                    }
+                                    
+                                    val bounds = LatLngBounds.Builder()
+                                        .include(startCoord)
+                                        .include(endCoord)
+                                        .build()
+                                        
+                                    cameraPositionState.animate(
+                                        update = CameraUpdateFactory.newLatLngBounds(bounds, 150),
+                                        durationMs = 1000
+                                    )
+                                }
+                            } finally {
+                                isLoadingRoute = false
                             }
                         }
                     },
@@ -421,19 +542,34 @@ fun NavigationMapScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(28.dp),
-                            tint = Color.White
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Get Direction",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
+                        if (isLoadingRoute) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 3.dp
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = "Loading...",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(28.dp),
+                                tint = Color.White
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Get Direction",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
                     }
                 }
             }
@@ -447,7 +583,8 @@ fun LocationTextField(
     value: String, 
     onValueChange: (String) -> Unit,
     suggestions: List<String> = emptyList(),
-    onSuggestionSelected: (String) -> Unit = {}
+    onSuggestionSelected: (String) -> Unit = {},
+    focusManager: FocusManager? = null
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -482,7 +619,14 @@ fun LocationTextField(
                     fontWeight = FontWeight.Medium
                 ),
                 cursorBrush = SolidColor(PinkPrimary),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        focusManager?.clearFocus()
+                        expanded = false
+                    }
+                )
             )
         }
 

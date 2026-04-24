@@ -1,6 +1,8 @@
 package com.example.composeapp.ui.main
 
 import com.example.composeapp.data.DataRepository
+import com.example.composeapp.data.Location
+import com.example.composeapp.data.WeatherLocation
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -23,5 +25,7 @@ class MainScreenViewModelTest {
 }
 
 private class FakeMyModelRepository : DataRepository {
-  override val data: Flow<List<String>> = flow { emit(listOf("Sample")) }
+  override val data: Flow<List<WeatherLocation>> = flow { 
+    emit(listOf(WeatherLocation(Location("Sample", 0.0, 0.0), null))) 
+  }
 }
